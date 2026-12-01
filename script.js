@@ -1,5 +1,8 @@
 let timerInterval = null;
 
+// Set this to the deployed Cloudflare Worker URL to enable AI verification.
+const AI_VERIFICATION_ENDPOINT = "PASTE_CLOUDFLARE_WORKER_URL_HERE";
+
 // ---------- GUI & FONT SIZE CONTROLS ----------
 function changeGuiSize(factor) {
     let currentSize = parseFloat(localStorage.getItem("guiSize") || "1");
@@ -1012,8 +1015,111 @@ function appendPunctuationMarkedToken(container, word, className) {
     container.appendChild(document.createTextNode(" "));
 }
 
+
+// ---------- OPTIONAL AI FALSE-POSITIVE VERIFICATION ----------
+// AI may only clear a flagged substitution when it confirms that both forms
+// are accepted British/American spellings of the same lexical word.
+function getAiVerificationCandidates(result) {
+    const candidates = [];
+    (result.pairs || []).forEach((pair, pairIndex) => {
+        if (pair.type !== "substitution" || pair.oi === null || pair.ti === null) return;
+        const expected = result.originalWords[pair.oi];
+        const candidate = result.typedWords[pair.ti];
+        if (!/[\p{L}]/u.test(wordCore(expected)) || !/[\p{L}]/u.test(wordCore(candidate))) return;
+
+        const classification = classifySubstitution(expected, candidate, result.originalWords, pair.oi);
+        if (!classification.full && !classification.half) return;
+
+        const context = (words, index) => words
+            .slice(Math.max(0, index - 4), Math.min(words.length, index + 5))
+            .join(" ").slice(0, 160);
+
+        candidates.push({
+            id: pairIndex,
+            expected,
+            candidate,
+            referenceContext: context(result.originalWords, pair.oi),
+            typedContext: context(result.typedWords, pair.ti)
+        });
+    });
+    return candidates;
+}
+
+async function requestAiFalsePositiveVerification(candidates) {
+    if (!candidates.length) return { status: "not-needed", approvedIds: [] };
+
+    if (!AI_VERIFICATION_ENDPOINT ||
+        !/^https:\/\/[^/]+/i.test(AI_VERIFICATION_ENDPOINT) ||
+        AI_VERIFICATION_ENDPOINT.includes("PASTE_CLOUDFLARE")) {
+        return { status: "not-configured", approvedIds: [] };
+    }
+    // Avoid unexpectedly large requests or an excessive number of API calls.
+    if (candidates.length > 100) return { status: "too-many-candidates", approvedIds: [] };
+
+    const batches = [];
+    for (let i = 0; i < candidates.length; i += 25) {
+        batches.push(candidates.slice(i, i + 25));
+    }
+
+    try {
+        const batchResults = await Promise.all(batches.map(async batch => {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 18000);
+            try {
+                const response = await fetch(AI_VERIFICATION_ENDPOINT, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ items: batch }),
+                    signal: controller.signal
+                });
+                if (!response.ok) throw new Error(`AI verification returned ${response.status}`);
+                const data = await response.json();
+                const allowedIds = new Set(batch.map(item => item.id));
+                return Array.isArray(data.approvedIds)
+                    ? data.approvedIds.filter(id => Number.isInteger(id) && allowedIds.has(id))
+                    : [];
+            } finally {
+                clearTimeout(timeout);
+            }
+        }));
+        return { status: "completed", approvedIds: [...new Set(batchResults.flat())] };
+    } catch (error) {
+        console.warn("AI verification unavailable; using the original assessment.", error);
+        return { status: "unavailable", approvedIds: [] };
+    }
+}
+
+function applyAiApprovedPairs(result, approvedIds) {
+    const approved = new Set(Array.isArray(approvedIds) ? approvedIds : []);
+    approved.forEach(pairIndex => {
+        const pair = result.pairs?.[pairIndex];
+        if (!pair || pair.type !== "substitution" || pair.oi === null || pair.ti === null) return;
+
+        const expected = result.originalWords[pair.oi];
+        const candidate = result.typedWords[pair.ti];
+        const classification = classifySubstitution(expected, candidate, result.originalWords, pair.oi);
+        if (!classification.full && !classification.half) return;
+
+        result.fullMistakes = Math.max(0, result.fullMistakes - classification.full);
+        result.halfMistakes = Math.max(0, result.halfMistakes - classification.half);
+
+        if (result.originalWordMark) result.originalWordMark[pair.oi] = false;
+        if (result.typedWordMark) result.typedWordMark[pair.ti] = false;
+        if (result.originalMark) result.originalMark[pair.oi] = false;
+        if (result.typedMark) result.typedMark[pair.ti] = false;
+        if (result.originalMarkType) result.originalMarkType[pair.oi] = null;
+    });
+
+    result.mistakes = result.fullMistakes + result.halfMistakes / 2;
+    const denominator = Number(result.masterWordCount || 0);
+    result.errorPercentage = denominator
+        ? Number(((result.mistakes * 100) / denominator).toFixed(2))
+        : 0;
+    return result;
+}
+
 // ---------- RESULT PAGE ----------
-function showResult() {
+async function showResult() {
     const state = getExamState();
     if (!state || state.status !== "completed") {
         const lastResult = readJSON("lastResult", null);
@@ -1037,6 +1143,32 @@ function showResult() {
     const timeTaken = Number(current.timeTaken || localStorage.getItem("timeTaken") || 0.001);
 
     const result = evaluateSSC(passage, typed);
+    const previousResult = readJSON("lastResult", null);
+    const cachedVerification = previousResult &&
+        previousResult.attemptId === (current.attemptId || current.id) &&
+        Array.isArray(previousResult.aiApprovedPairs) &&
+        ["completed", "unavailable", "not-configured", "not-needed", "too-many-candidates"].includes(previousResult.aiVerificationStatus);
+
+    let aiVerification;
+    if (cachedVerification) {
+        aiVerification = {
+            status: previousResult.aiVerificationStatus,
+            approvedIds: previousResult.aiApprovedPairs
+        };
+    } else {
+        const resultBoxForStatus = document.getElementById("resultBox");
+        if (resultBoxForStatus) {
+            resultBoxForStatus.replaceChildren();
+            const status = document.createElement("p");
+            status.id = "aiVerificationStatus";
+            status.textContent = "Checking flagged word spellings with AI...";
+            resultBoxForStatus.appendChild(status);
+        }
+        const candidates = getAiVerificationCandidates(result);
+        aiVerification = await requestAiFalsePositiveVerification(candidates);
+    }
+
+    applyAiApprovedPairs(result, aiVerification.approvedIds);
     const wordsTypedCount = result.typedWords.length;
     const grossWPM = Number((wordsTypedCount / timeTaken).toFixed(2));
     const netWPM = Number(Math.max(0, grossWPM - (result.mistakes / timeTaken)).toFixed(2));
@@ -1053,6 +1185,8 @@ function showResult() {
         fullMistakes: result.fullMistakes,
         halfMistakes: result.halfMistakes,
         mistakes: result.mistakes,
+        aiVerificationStatus: aiVerification.status,
+        aiApprovedPairs: aiVerification.approvedIds,
         timeTaken,
         passageName: current.passageName || localStorage.getItem("currentPassageName") || "",
         date: current.completedAt
@@ -1072,6 +1206,23 @@ function showResult() {
     const resultBox = document.getElementById("resultBox");
     if (resultBox) {
         resultBox.replaceChildren();
+        const aiStatus = document.createElement("p");
+        aiStatus.className = "ai-verification-status";
+        if (aiVerification.status === "completed") {
+            aiStatus.textContent = aiVerification.approvedIds.length
+                ? `AI verification complete: ${aiVerification.approvedIds.length} false-positive word error(s) removed.`
+                : "AI verification complete: no flagged spelling variants were approved.";
+        } else if (aiVerification.status === "not-needed") {
+            aiStatus.textContent = "AI verification: no flagged word substitutions needed checking.";
+        } else if (aiVerification.status === "not-configured") {
+            aiStatus.textContent = "AI verification is not configured yet; the standard assessment is shown.";
+        } else if (aiVerification.status === "too-many-candidates") {
+            aiStatus.textContent = "AI verification was skipped because too many words were flagged; the standard assessment is shown.";
+        } else {
+            aiStatus.textContent = "AI verification was unavailable; the standard assessment is shown.";
+        }
+        resultBox.appendChild(aiStatus);
+
         const lines = [
             ["Gross WPM", resultRecord.grossWPM],
             ["Net WPM", resultRecord.netWPM],
@@ -1471,6 +1622,7 @@ function downloadResult() {
     const passage = record.passage || "";
     const typed = record.typed || "";
     const result = evaluateSSC(passage, typed);
+    applyAiApprovedPairs(result, record.aiApprovedPairs || []);
     const allottedMinutes = Number(
         getExamState()?.durationMinutes || localStorage.getItem("currentTime") || 0
     );
