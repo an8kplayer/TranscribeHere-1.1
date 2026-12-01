@@ -1,7 +1,7 @@
 let timerInterval = null;
 
 // Set this to the deployed Cloudflare Worker URL to enable AI verification.
-const AI_VERIFICATION_ENDPOINT = "PASTE_CLOUDFLARE_WORKER_URL_HERE";
+const AI_VERIFICATION_ENDPOINT = "https://transcribehere-ai-verifier.anandkumar54321678.workers.dev";
 
 // ---------- GUI & FONT SIZE CONTROLS ----------
 function changeGuiSize(factor) {
