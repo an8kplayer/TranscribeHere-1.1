@@ -1,7 +1,7 @@
 let timerInterval = null;
 
 // Set this to the deployed Cloudflare Worker URL to enable AI verification.
-const AI_VERIFICATION_ENDPOINT = "https://transcribehere-ai-verifier.anandkumar54321678.workers.dev";
+const AI_VERIFICATION_ENDPOINT = "PASTE_CLOUDFLARE_WORKER_URL_HERE";
 
 // ---------- GUI & FONT SIZE CONTROLS ----------
 function changeGuiSize(factor) {
@@ -1017,8 +1017,9 @@ function appendPunctuationMarkedToken(container, word, className) {
 
 
 // ---------- OPTIONAL AI FALSE-POSITIVE VERIFICATION ----------
-// AI may only clear a flagged substitution when it confirms that both forms
-// are accepted British/American spellings of the same lexical word.
+// AI may clear a flagged substitution only for a verified spelling variant.
+// It may clear an omission only when it identifies a nearby candidate token
+// that JavaScript independently confirms is the same accepted word.
 function getAiVerificationCandidates(result) {
     const candidates = [];
     (result.pairs || []).forEach((pair, pairIndex) => {
@@ -1045,51 +1046,133 @@ function getAiVerificationCandidates(result) {
     return candidates;
 }
 
-async function requestAiFalsePositiveVerification(candidates) {
-    if (!candidates.length) return { status: "not-needed", approvedIds: [] };
+function getAiOmissionCandidates(result) {
+    const candidates = [];
+    const pairs = result.pairs || [];
+    const typedPairByIndex = new Map();
+    pairs.forEach(pair => {
+        const indices = pair.tis || (pair.ti === null || pair.ti === undefined ? [] : [pair.ti]);
+        indices.forEach(index => typedPairByIndex.set(index, pair));
+    });
+
+    pairs.forEach((pair, pairIndex) => {
+        if (pair.type !== "omission" || pair.oi === null) return;
+        const expected = result.originalWords[pair.oi];
+        if (!/[\p{L}\p{N}]/u.test(wordCore(expected))) return;
+
+        // Find the typed-text gap between the closest aligned words on either side.
+        let previousTypedIndex = -1;
+        let nextTypedIndex = result.typedWords.length;
+        for (let k = pairIndex - 1; k >= 0; k--) {
+            const prior = pairs[k];
+            if (prior.type !== "addition" && prior.ti !== null && prior.ti !== undefined) {
+                previousTypedIndex = Math.max(previousTypedIndex, ...(prior.tis || [prior.ti]));
+                break;
+            }
+        }
+        for (let k = pairIndex + 1; k < pairs.length; k++) {
+            const next = pairs[k];
+            if (next.type !== "addition" && next.ti !== null && next.ti !== undefined) {
+                nextTypedIndex = Math.min(...(next.tis || [next.ti]));
+                break;
+            }
+        }
+
+        // Only consider unaligned typed words strictly between the aligned
+        // neighbours. A word written before its required position is a reorder,
+        // not proof that the reference word was correctly transcribed.
+        const from = previousTypedIndex + 1;
+        const to = nextTypedIndex;
+        const typedOptions = [];
+        for (let ti = from; ti < to; ti++) {
+            const typedPair = typedPairByIndex.get(ti);
+            // Only an unpaired addition can be reassigned safely. Never steal a
+            // token already aligned to another reference word.
+            if (typedPair?.type !== "addition") continue;
+            typedOptions.push({ typedIndex: ti, token: result.typedWords[ti] });
+        }
+        // Keep the request bounded. If a very large unmatched gap exists,
+        // skip it rather than asking AI to search an unmanageably broad span.
+        if (!typedOptions.length || typedOptions.length > 8) return;
+
+        candidates.push({
+            id: pairIndex,
+            expected,
+            referenceContext: result.originalWords
+                .slice(Math.max(0, pair.oi - 4), Math.min(result.originalWords.length, pair.oi + 5))
+                .join(" ").slice(0, 160),
+            typedContext: result.typedWords.slice(from, to).join(" ").slice(0, 160),
+            typedOptions
+        });
+    });
+    return candidates;
+}
+
+async function requestAiFalsePositiveVerification(candidates, omissionCandidates = []) {
+    if (!candidates.length && !omissionCandidates.length) {
+        return { status: "not-needed", approvedIds: [], approvedOmissionMatches: [] };
+    }
 
     if (!AI_VERIFICATION_ENDPOINT ||
         !/^https:\/\/[^/]+/i.test(AI_VERIFICATION_ENDPOINT) ||
         AI_VERIFICATION_ENDPOINT.includes("PASTE_CLOUDFLARE")) {
-        return { status: "not-configured", approvedIds: [] };
+        return { status: "not-configured", approvedIds: [], approvedOmissionMatches: [] };
     }
     // Avoid unexpectedly large requests or an excessive number of API calls.
-    if (candidates.length > 100) return { status: "too-many-candidates", approvedIds: [] };
-
-    const batches = [];
-    for (let i = 0; i < candidates.length; i += 25) {
-        batches.push(candidates.slice(i, i + 25));
+    if (candidates.length > 100 || omissionCandidates.length > 100) {
+        return { status: "too-many-candidates", approvedIds: [], approvedOmissionMatches: [] };
     }
 
+    const batchSize = 10;
+    const batchCount = Math.max(Math.ceil(candidates.length / batchSize), Math.ceil(omissionCandidates.length / batchSize));
     try {
-        const batchResults = await Promise.all(batches.map(async batch => {
+        const batchResults = await Promise.all(Array.from({ length: batchCount }, async (_, batchIndex) => {
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), 18000);
             try {
                 const response = await fetch(AI_VERIFICATION_ENDPOINT, {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ items: batch }),
+                    body: JSON.stringify({
+                        items: candidates.slice(batchIndex * batchSize, (batchIndex + 1) * batchSize),
+                        omissions: omissionCandidates.slice(batchIndex * batchSize, (batchIndex + 1) * batchSize)
+                    }),
                     signal: controller.signal
                 });
                 if (!response.ok) throw new Error(`AI verification returned ${response.status}`);
                 const data = await response.json();
-                const allowedIds = new Set(batch.map(item => item.id));
-                return Array.isArray(data.approvedIds)
-                    ? data.approvedIds.filter(id => Number.isInteger(id) && allowedIds.has(id))
-                    : [];
+                const allowedIds = new Set(candidates.slice(batchIndex * batchSize, (batchIndex + 1) * batchSize).map(item => item.id));
+                const allowedOmissions = new Map(
+                    omissionCandidates.slice(batchIndex * batchSize, (batchIndex + 1) * batchSize)
+                        .map(item => [item.id, new Set(item.typedOptions.map(option => option.typedIndex))])
+                );
+                return {
+                    approvedIds: Array.isArray(data.approvedIds)
+                        ? data.approvedIds.filter(id => Number.isInteger(id) && allowedIds.has(id))
+                        : [],
+                    approvedOmissionMatches: Array.isArray(data.approvedOmissionMatches)
+                        ? data.approvedOmissionMatches.filter(match =>
+                            match && Number.isInteger(match.id) &&
+                            Number.isInteger(match.typedIndex) &&
+                            allowedOmissions.get(match.id)?.has(match.typedIndex))
+                        : []
+                };
             } finally {
                 clearTimeout(timeout);
             }
         }));
-        return { status: "completed", approvedIds: [...new Set(batchResults.flat())] };
+        return {
+            status: "completed",
+            approvedIds: [...new Set(batchResults.flatMap(item => item.approvedIds))],
+            approvedOmissionMatches: batchResults.flatMap(item => item.approvedOmissionMatches)
+        };
     } catch (error) {
         console.warn("AI verification unavailable; using the original assessment.", error);
-        return { status: "unavailable", approvedIds: [] };
+        return { status: "unavailable", approvedIds: [], approvedOmissionMatches: [] };
     }
 }
 
-function applyAiApprovedPairs(result, approvedIds) {
+function applyAiApprovedPairs(result, approvedIds, approvedOmissionMatches = []) {
     const approved = new Set(Array.isArray(approvedIds) ? approvedIds : []);
     approved.forEach(pairIndex => {
         const pair = result.pairs?.[pairIndex];
@@ -1109,6 +1192,40 @@ function applyAiApprovedPairs(result, approvedIds) {
         if (result.typedMark) result.typedMark[pair.ti] = false;
         if (result.originalMarkType) result.originalMarkType[pair.oi] = null;
     });
+
+    // A false omission is cleared only if Gemini points to a nearby addition
+    // and the local evaluator independently confirms an exact/accepted variant.
+    const consumedPairs = new Set();
+    const replacements = [];
+    for (const match of (Array.isArray(approvedOmissionMatches) ? approvedOmissionMatches : [])) {
+        const omission = result.pairs?.[match.id];
+        if (consumedPairs.has(match.id) || !omission || omission.type !== "omission" || omission.oi === null) continue;
+        const typedIndex = match.typedIndex;
+        if (!Number.isInteger(typedIndex) || typedIndex < 0 || typedIndex >= result.typedWords.length) continue;
+
+        const additionIndex = result.pairs.findIndex((pair, index) =>
+            !consumedPairs.has(index) && pair.type === "addition" && pair.ti === typedIndex);
+        if (additionIndex < 0) continue;
+
+        const expected = result.originalWords[omission.oi];
+        const candidate = result.typedWords[typedIndex];
+        if (!wordLetters(expected) || wordLetters(expected) !== wordLetters(candidate)) continue;
+
+        consumedPairs.add(match.id);
+        consumedPairs.add(additionIndex);
+        replacements.push({ oi: omission.oi, ti: typedIndex, type: "match" });
+        result.fullMistakes = Math.max(0, result.fullMistakes - 2);
+        if (result.originalWordMark) result.originalWordMark[omission.oi] = false;
+        if (result.typedWordMark) result.typedWordMark[typedIndex] = false;
+        if (result.originalMark) result.originalMark[omission.oi] = false;
+        if (result.typedMark) result.typedMark[typedIndex] = false;
+        if (result.originalMarkType) result.originalMarkType[omission.oi] = null;
+    }
+    if (consumedPairs.size) {
+        result.pairs = result.pairs.filter((_, index) => !consumedPairs.has(index))
+            .concat(replacements)
+            .sort((a, b) => a.oi - b.oi || a.ti - b.ti);
+    }
 
     result.mistakes = result.fullMistakes + result.halfMistakes / 2;
     const denominator = Number(result.masterWordCount || 0);
@@ -1147,13 +1264,15 @@ async function showResult() {
     const cachedVerification = previousResult &&
         previousResult.attemptId === (current.attemptId || current.id) &&
         Array.isArray(previousResult.aiApprovedPairs) &&
+        Array.isArray(previousResult.aiApprovedOmissions) &&
         ["completed", "unavailable", "not-configured", "not-needed", "too-many-candidates"].includes(previousResult.aiVerificationStatus);
 
     let aiVerification;
     if (cachedVerification) {
         aiVerification = {
             status: previousResult.aiVerificationStatus,
-            approvedIds: previousResult.aiApprovedPairs
+            approvedIds: previousResult.aiApprovedPairs,
+            approvedOmissionMatches: previousResult.aiApprovedOmissions
         };
     } else {
         const resultBoxForStatus = document.getElementById("resultBox");
@@ -1161,14 +1280,15 @@ async function showResult() {
             resultBoxForStatus.replaceChildren();
             const status = document.createElement("p");
             status.id = "aiVerificationStatus";
-            status.textContent = "Checking flagged word spellings with AI...";
+            status.textContent = "AI is checking flagged words and possible false omissions...";
             resultBoxForStatus.appendChild(status);
         }
         const candidates = getAiVerificationCandidates(result);
-        aiVerification = await requestAiFalsePositiveVerification(candidates);
+        const omissionCandidates = getAiOmissionCandidates(result);
+        aiVerification = await requestAiFalsePositiveVerification(candidates, omissionCandidates);
     }
 
-    applyAiApprovedPairs(result, aiVerification.approvedIds);
+    applyAiApprovedPairs(result, aiVerification.approvedIds, aiVerification.approvedOmissionMatches);
     const wordsTypedCount = result.typedWords.length;
     const grossWPM = Number((wordsTypedCount / timeTaken).toFixed(2));
     const netWPM = Number(Math.max(0, grossWPM - (result.mistakes / timeTaken)).toFixed(2));
@@ -1187,6 +1307,7 @@ async function showResult() {
         mistakes: result.mistakes,
         aiVerificationStatus: aiVerification.status,
         aiApprovedPairs: aiVerification.approvedIds,
+        aiApprovedOmissions: aiVerification.approvedOmissionMatches,
         timeTaken,
         passageName: current.passageName || localStorage.getItem("currentPassageName") || "",
         date: current.completedAt
@@ -1209,11 +1330,12 @@ async function showResult() {
         const aiStatus = document.createElement("p");
         aiStatus.className = "ai-verification-status";
         if (aiVerification.status === "completed") {
-            aiStatus.textContent = aiVerification.approvedIds.length
-                ? `AI verification complete: ${aiVerification.approvedIds.length} false-positive word error(s) removed.`
-                : "AI verification complete: no flagged spelling variants were approved.";
+            const clearedCount = aiVerification.approvedIds.length + aiVerification.approvedOmissionMatches.length;
+            aiStatus.textContent = clearedCount
+                ? `AI verification complete: ${aiVerification.approvedIds.length} false-positive word error(s) and ${aiVerification.approvedOmissionMatches.length} false omission(s) cleared.`
+                : "AI verification complete: no false-positive word errors or omissions were confirmed.";
         } else if (aiVerification.status === "not-needed") {
-            aiStatus.textContent = "AI verification: no flagged word substitutions needed checking.";
+            aiStatus.textContent = "AI verification: no flagged words or possible false omissions needed checking.";
         } else if (aiVerification.status === "not-configured") {
             aiStatus.textContent = "AI verification is not configured yet; the standard assessment is shown.";
         } else if (aiVerification.status === "too-many-candidates") {
@@ -1622,7 +1744,7 @@ function downloadResult() {
     const passage = record.passage || "";
     const typed = record.typed || "";
     const result = evaluateSSC(passage, typed);
-    applyAiApprovedPairs(result, record.aiApprovedPairs || []);
+    applyAiApprovedPairs(result, record.aiApprovedPairs || [], record.aiApprovedOmissions || []);
     const allottedMinutes = Number(
         getExamState()?.durationMinutes || localStorage.getItem("currentTime") || 0
     );
