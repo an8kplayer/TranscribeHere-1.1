@@ -1,0 +1,8 @@
+name = "transcribehere-ai-verifier"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Replace with your GitHub Pages site origin, e.g. https://yourname.github.io
+# Add http://localhost:8787 as a second comma-separated origin only if testing locally.
+ALLOWED_ORIGINS = "https://YOUR-GITHUB-USERNAME.github.io"
